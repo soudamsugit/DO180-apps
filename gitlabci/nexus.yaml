@@ -1,0 +1,44 @@
+# 3. Download the job artifacts archive instead of raw console trace
+    - echo "Downloading artifacts archive..."
+    - |
+      curl --location --silent --fail --header "PRIVATE-TOKEN: ${GITLAB_API_TOKEN}" \
+        "${CI_API_V4_URL}/projects/${TARGET_PROJECT_ID}/jobs/${TARGET_JOB_ID}/artifacts" \
+        --output artifacts.zip
+
+    # 4. Extract gl-dependency-scanning-report.json and parse with jq
+    - |
+      unzip -p artifacts.zip gl-dependency-scanning-report.json > report.json
+      # Optional: also extract scan.json if present for Maven groupId lookup
+      unzip -p artifacts.zip scan.json > scan.json 2>/dev/null || echo '{}' > scan.json
+
+      jq -r --arg app "${APP_NAME}" '
+        . as $rep |
+        (
+          [ input.policyEvaluationResult.alerts[]?.trigger.componentFacts[]?.componentIdentifier.coordinates
+            | select(.artifactId != null and .version != null and .groupId != null)
+            | {key: "\(.artifactId)|\(.version)", val: .groupId}
+          ] | from_entries
+        ) as $groups |
+        [
+          $rep.vulnerabilities[]? as $v |
+          ($v.location.dependency.package.name // "") as $pkg |
+          ($v.location.dependency.version // "") as $ver |
+          ($groups["\($pkg)|\($ver)"] // "") as $grp |
+          (if $grp != "" then "\($grp):\($pkg)" else $pkg end) as $full_pkg |
+          ($v.severity // "") as $sev |
+          ($v.message // "") as $msg |
+          (
+            [ $v.identifiers[]? | select(.type == "cve") | {cve: (.value // ""), url: (.url // "")} ]
+            | if length > 0 then . else [{cve: ($v.cve // ""), url: ""}] end
+          )[] |
+          {app: $app, cve: .cve, sev: $sev, pkg: $full_pkg, ver: $ver, url: .url, msg: $msg}
+        ]
+        | unique_by([.app, .cve, .pkg, .ver])
+        | sort_by(.sev, .pkg, .cve)[]
+        | [.app, .cve, .sev, .pkg, .ver, .url, .msg]
+        | @csv
+      ' report.json scan.json > "${APP_NAME}_extracted_job.log"
+
+    # 5. Output/Process the extracted rows
+    - echo "---- Content of Extracted Report ----"
+    - cat "${APP_NAME}_extracted_job.log"
